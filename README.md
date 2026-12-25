@@ -7,7 +7,7 @@
 В репозитории нужен только `ip-check.sh`. Замените `OWNER`, `REPO` и `COMMIT` на владельца, имя репозитория и SHA проверенного коммита. Для запуска текущей версии вместо SHA можно указать ветку `main`. В примерах используются тестовые адреса. Подставьте IP сервера и домен, который он обслуживает.
 
 ```bash
-URL='https://raw.githubusercontent.com/OWNER/REPO/COMMIT/ip-check.sh'
+URL='https://raw.githubusercontent.com/sh1sh1n/website-blocking-test/COMMIT/ip-check.sh'
 set -o pipefail
 
 curl -q -fsSL "$URL" | bash -s -- --ip 192.0.2.10 --domain example.org
