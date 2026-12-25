@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Одноадресная диагностика веб-сервера. Bash 3.2+, Linux / macOS.
+# ip-check 2.0. Диагностика доступности своего сайта. Bash 3.2+, Linux / macOS.
 # Все команды определены до запуска, stdin не используется для ввода данных.
 set -u
 export LC_ALL=C
@@ -7,9 +7,18 @@ umask 077
 
 usage() {
   cat <<'HELP'
-ip-check.sh --ip IPv4 [--domain HOST] [параметры]
-  -i, --ip IPv4            обязательный адрес сервера
-  -d, --domain HOST        имя сайта для DNS, SNI, сертификата и Host
+ip-check 2.0
+  --ip IPv4                         TCP и TLS без SNI
+  --domain HOST                     проверка IPv4 из системного DNS
+  --ip IPv4 --domain HOST           только указанный IP, с SNI и Host
+  --ip IPv4 --domain HOST --compare указанный IP и адреса из DNS
+  -i и -d — короткие варианты --ip и --domain
+  -v, --verbose            детали curl, профиль передачи и тесты OpenSSL
+      --rkn                домен через сторонний rkn-test.ru (без ключа)
+      --rkn-seyka          явные --ip и/или --domain через платный API Сейки
+                           (переменная SEYKA_API_KEY). Для API нужен Python 3.
+      --https-only         без проверки порта 80
+      --http2              предложить HTTP/2, показать согласованную версию
   -p, --port PORT          порт HTTPS (443). При 80 проверяется только HTTP
   -n, --repeat N           число попыток (1–10, по умолчанию 3)
   -t, --timeout SEC        лимит на один запрос (1–60, по умолчанию 8)
@@ -18,8 +27,8 @@ ip-check.sh --ip IPv4 [--domain HOST] [параметры]
       --control-domain HOST  второй HTTPS-сайт на том же IP, проверяется /
       --trace              показать краткий traceroute или mtr
   -h, --help               справка
-Без --domain проверяются TCP и, если доступен OpenSSL, TLS без SNI.
-При указании домена нужен curl. Запросы идут прямо на --ip, без редиректов.
+С доменом дополнительные проверки OpenSSL включаются через --verbose.
+Для сайта нужен curl. До 8 разных IPv4 из DNS, без перехода по редиректам.
 Пример: bash ip-check.sh --ip 192.0.2.10 --domain example.org --repeat 3
 HELP
 }
@@ -46,10 +55,17 @@ valid_host() {
 }
 
 parse_args() {
-  ip='' domain='' control='' port=443 attempts=3 limit=8 path=/ trace=0 expected=''
+  ip='' domain='' control='' port=443 attempts=3 limit=8 path=/ trace=0 expected='' registry='' verbose=0 compare=0 https_only=0 proto=--http1.1
   while (( $# )); do
     case $1 in
       -h|--help) usage; exit 0 ;;
+      --rkn|--rkn-seyka)
+        [[ -z $registry ]] || die 'Выберите один источник реестра'
+        registry=$1; shift; continue ;;
+      -v|--verbose) verbose=1; shift; continue ;;
+      --compare) compare=1; shift; continue ;;
+      --https-only) https_only=1; shift; continue ;;
+      --http2) proto=--http2; shift; continue ;;
       --trace) trace=1; shift; continue ;;
       --*=*) set -- "${1%%=*}" "${1#*=}" "${@:2}"; continue ;;
       -i|--ip|-d|--domain|-p|--port|-n|--repeat|-t|--timeout|--path|--control-domain|--expect-bytes)
@@ -68,7 +84,18 @@ parse_args() {
     esac
     shift 2
   done
-  valid_ip "$ip" || die 'Укажите --ip с IPv4, например --ip 192.0.2.10'
+  [[ -n $domain || -n $ip ]] || die 'Укажите --domain или --ip'
+  if (( compare )) && [[ -z $domain || -z $ip ]]; then die '--compare требует --ip и --domain'; fi
+  if [[ $proto == --http2 && ( -z $domain || $port == 80 ) ]]; then die '--http2 требует домен и порт HTTPS'; fi
+  if (( https_only )) && [[ $port == 80 ]]; then die '--https-only несовместим с --port 80'; fi
+  [[ -z $ip ]] || valid_ip "$ip" || die 'Укажите --ip с IPv4, например --ip 192.0.2.10'
+  if [[ $registry == --rkn && -z $domain ]]; then die '--rkn требует домен. Для IP есть --rkn-seyka'; fi
+  if [[ -n $registry ]]; then
+    have python3 && have curl || die 'Для запросов к реестру нужны Python 3 и curl'
+  fi
+  if [[ $registry == --rkn-seyka ]]; then
+    [[ $api_key =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die 'Нужен корректный SEYKA_API_KEY'
+  fi
   number "$port" 65535 || die 'Порт должен быть от 1 до 65535'
   number "$attempts" 10 || die '--repeat должен быть от 1 до 10'
   number "$limit" 60 || die '--timeout должен быть от 1 до 60'
@@ -80,6 +107,7 @@ parse_args() {
     (( expected < limit * 1048576 )) || die 'Увеличьте --timeout или выберите файл поменьше. Лимит скорости 1 МиБ/с'
   fi
   if [[ -n $control ]]; then
+    [[ -n $ip ]] || die 'Укажите --ip, на котором размещён контрольный сайт'
     valid_host "$control" && [[ -n $domain && $port != 80 ]] || die 'Для --control-domain нужны второе имя, --domain и порт HTTPS'
     [[ $(printf %s "$domain" | tr A-Z a-z) != "$(printf %s "$control" | tr A-Z a-z)" ]] || die 'Укажите разные домены'
   fi
@@ -96,8 +124,8 @@ bounded() {
   esac
 }
 
-auxiliary() {
-  local result status records
+ping_check() {
+  local status
   if [[ -n $timer ]] && have ping; then
     bounded 4 ping -n -c 2 "$ip" >/dev/null 2>&1
     status=$?
@@ -108,28 +136,47 @@ auxiliary() {
   else
     echo 'ICMP: пропуск (нет ping или таймера)'
   fi
-  if [[ -n $domain ]]; then
-    if [[ -n $timer ]] && have getent; then
-      result=$(bounded "$limit" getent ahostsv4 "$domain" 2>/dev/null)
-      status=$?
-      records=$(printf '%s\n' "$result" | awk '{print $1}')
-    elif [[ -n $timer ]] && have dscacheutil; then
-      result=$(bounded "$limit" dscacheutil -q host -a name "$domain" 2>/dev/null)
-      status=$?
-      records=$(printf '%s\n' "$result" | awk '$1=="ip_address:" {print $2}')
+}
+
+# Снимок системного резолвера один раз за запуск. Сохраняем порядок ответа.
+resolve_site() {
+  local result status candidate raw
+  if [[ -z $timer ]]; then
+    echo 'DNS: нет timeout, gtimeout или Perl'
+    return 2
+  elif have getent; then
+    result=$(bounded "$limit" getent ahostsv4 "$domain" 2>/dev/null)
+    status=$?
+    raw=$(printf '%s\n' "$result" | awk '{print $1}')
+  elif have dscacheutil; then
+    result=$(bounded "$limit" dscacheutil -q host -a name "$domain" 2>/dev/null)
+    status=$?
+    raw=$(printf '%s\n' "$result" | awk '$1=="ip_address:" {print $2}')
+  elif have python3; then
+    raw=$(bounded "$limit" python3 -I -c 'import socket,sys
+for r in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET, socket.SOCK_STREAM):
+    print(r[4][0])' "$domain" 2>/dev/null)
+    status=$?
+  else
+    echo 'DNS: нужен getent, dscacheutil или Python 3'
+    return 2
+  fi
+  if (( status != 0 )); then echo "DNS: ошибка системного резолвера (rc=$status)"; return 1; fi
+  while IFS= read -r candidate; do
+    valid_ip "$candidate" || continue
+    [[ " $records " == *" $candidate "* ]] && continue
+    records="${records:+$records }$candidate"
+  done <<< "$raw"
+  if [[ -z $records ]]; then echo 'DNS: нет IPv4'; return 1; fi
+  printf 'DNS IPv4: %s' "$records"
+  if [[ -n $direct ]]; then
+    if [[ " $records " == *" $direct "* ]]; then
+      printf ' (заданный IP найден)'
     else
-      echo 'DNS: пропуск (нет getent/dscacheutil или таймера)'
-      return
-    fi
-    records=$(printf '%s\n' "$records" | grep -E '^[0-9]+(\.[0-9]+){3}$' | sort -u | paste -sd, -)
-    if [[ -z $records ]]; then
-      echo "DNS: системный резолвер не вернул IPv4 (rc=$status). Проверяю заданный IP напрямую."
-    elif [[ ,$records, == *,"$ip",* ]]; then
-      echo "DNS: $records (заданный IP найден)"
-    else
-      echo "DNS: $records (другой IP, возможны CDN, прокси или балансировка)"
+      printf ' (указанный IP отсутствует в ответе)'
     fi
   fi
+  printf '\n'
 }
 
 route_check() {
@@ -184,10 +231,12 @@ tcp_only() {
   fi
   rc=$?
   if (( rc == 0 )); then
-    echo "TCP $p: OK"
+    tcp_result=OK
+    if (( verbose )); then echo "TCP $p: OK"; fi
     return 0
   fi
-  echo "TCP $p: $(failure "$rc" "$tmp/log") (rc=$rc)"
+  tcp_result=$(failure "$rc" "$tmp/log")
+  if (( verbose )); then echo "TCP $p: $tcp_result (rc=$rc)"; fi
   return 1
 }
 
@@ -218,20 +267,74 @@ handshake() {
   fi
 }
 
-# Одна транзакция даёт все времена, даже если соединение оборвалось после HTTP 200.
-# GET вместо HEAD. Тело и заголовки не публикуются. Время в секундах от старта.
+# Читаем поток без сохранения страницы. Замеры относятся к получению данных curl.
+# Метрики curl идут отдельно в stderr, поэтому тело не может подменить их.
+observe() {
+  python3 -I -c '
+import os, time
+first = last = None
+total = 0
+points = {}
+while True:
+    data = os.read(0, 65536)
+    now = time.monotonic()
+    if not data:
+        break
+    if first is None:
+        first = now
+    last = now
+    total += len(data)
+    points[int(now-first)] = total
+if first is None:
+    print("0|0|0|0|-")
+else:
+    profile = " ".join("+%ds=%d" % p for p in sorted(points.items()))
+    print("%d|%.2f|%.2f|%d|%s" % (total, last-first, now-last, now-last >= 3, profile))
+'
+}
+
+# Печатаем только выбранные поля финального ответа. Исключаем управляющие символы.
+headers() {
+  awk '
+    /^HTTP\// {delete values; next}
+    {
+      key=tolower($1)
+      if (key ~ /^(content-length|content-encoding|cf-ray|cf-cache-status|transfer-encoding):$/) {
+        sub(/^[^:]+:[ \t]*/, "")
+        gsub(/[^A-Za-z0-9._,: +\/-]/, "")
+        values[key]=substr($0,1,80)
+      }
+    }
+    END {
+      n=split("content-length: content-encoding: transfer-encoding: cf-ray: cf-cache-status:", fields, " ")
+      for(i=1;i<=n;i++) if (fields[i] in values) printf "  %s %s",fields[i],values[fields[i]]
+    }' "$tmp/headers"
+}
+
 web() {
-  local scheme=$1 host=$2 p=$3 resource=$4 metrics rc connect app first total
-  local reason detail wanted=${5:-}
-  metrics=$(curl -q --silent --show-error --verbose --noproxy '*' --ipv4 --http1.1 \
-    --resolve "$host:$p:$ip" --connect-timeout "$limit" --max-time "$limit" \
-    --limit-rate 1M -H 'Accept-Encoding: identity' -o /dev/null \
-    -w '%{http_code}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{size_download}|%{time_total}' \
-    "$scheme://$host:$p$resource" 2>"$tmp/log")
-  rc=$?
+  local scheme=$1 host=$2 p=$3 resource=$4 metrics rc connect app first total actual
+  local reason detail wanted=${5:-} protocol=$proto size active idle paused profile hdr
+  local fmt='%{http_code}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{size_download}|%{time_total}|%{http_version}'
+  local -a request status
+  [[ $scheme == http ]] && protocol=--http1.1
+  request=(curl -q --silent --show-error --verbose --noproxy '*' --ipv4 "$protocol"
+    --resolve "$host:$p:$ip" --connect-timeout "$connect_limit" --max-time "$limit"
+    --limit-rate 1M -H 'Accept-Encoding: identity' -D "$tmp/headers" "$scheme://$host:$p$resource")
+  : >"$tmp/headers"
+  stalled=0
+  if (( observer )); then
+    "${request[@]}" --no-buffer -o - -w "%{stderr}\nIPCHECK=$fmt\n" 2>"$tmp/log" | observe >"$tmp/profile"
+    status=("${PIPESTATUS[@]}")
+    rc=${status[0]}
+    metrics=$(sed -n 's/^IPCHECK=//p' "$tmp/log" | tail -n 1)
+    if (( status[1] != 0 )); then echo 'Локальная ошибка при измерении потока.'; rc=23; fi
+  else
+    metrics=$("${request[@]}" -o /dev/null -w "$fmt" 2>"$tmp/log")
+    rc=$?
+  fi
   # Не используем произвольный текст заголовков ответа для классификации ошибок.
   grep -E '^([*] |curl: )' "$tmp/log" >"$tmp/error" || :
-  IFS='|' read -r code connect app first bytes total <<< "$metrics"
+  IFS='|' read -r code connect app first bytes total actual <<< "$metrics"
   tcp=0 tls=0 ok=0 stage=TCP reason=OK
   if [[ $connect == *[1-9]* || $app == *[1-9]* || $code == [1-5][0-9][0-9] ]]; then
     tcp=1
@@ -257,6 +360,7 @@ web() {
       LOCAL_CA|PERMISSION) stage=LOCAL ;;
     esac
   fi
+  if (( rc == 23 )) || [[ -z $metrics && $reason != PERMISSION ]]; then stage=LOCAL; reason=MEASUREMENT; ok=0; fi
   if (( ok )); then
     case $code in
       3??) reason=REDIRECT ;;
@@ -265,24 +369,105 @@ web() {
   fi
   if (( ok )) && [[ -n $wanted && $code == 2?? && $bytes != "$wanted" ]]; then
     ok=0 stage=BODY reason=SIZE_MISMATCH
-    echo "Ожидалось $wanted байт, получено $bytes."
+    if (( verbose )); then echo "Ожидалось $wanted байт, получено $bytes."; fi
   fi
+  hdr=''
+  if [[ -n $actual && $actual != 0 ]]; then hdr=$(headers); fi
+  active='' idle='' profile=''
+  if (( observer && rc == 28 )) && [[ $stage == BODY ]]; then
+    IFS='|' read -r size active idle paused profile < "$tmp/profile"
+    if [[ -n $size && $size == "$bytes" && $size != 0 ]]; then
+      stalled=$paused
+    else
+      idle=''
+    fi
+  fi
+
+  last_reason=$reason
+  if (( ! verbose )); then
+    if (( $# == 5 )); then
+      # Только основной GET. Пятый аргумент может быть пустым.
+      row "$connect" "$app" "$first" "$total" "$actual" "$reason" "$idle"
+      if [[ -n $hdr && $hdr != "$last_headers" ]]; then
+        printf '%s\n' "$hdr" >>"$tmp/selected"
+        last_headers=$hdr
+      fi
+    else
+      if [[ $scheme == http ]]; then
+        plain_status="$plain_status ${code:-000}"
+      fi
+    fi
+    return 0
+  fi
+
   printf '%s://%s:%s%s  %s/%s  HTTP=%s bytes=%s rc=%d\n' \
     "$scheme" "$host" "$p" "$resource" "$stage" "$reason" "${code:-000}" "${bytes:-0}" "$rc"
   printf '  tcp=%s tls=%s first_byte=%s total=%s s\n' \
     "${connect:--}" "${app:--}" "${first:--}" "${total:--}"
+  if [[ -n $actual && $actual != 0 ]]; then printf '  HTTP/%s%s\n' "$actual" "$hdr"; fi
+  if [[ -n $idle ]]; then
+    printf '  От первого до последнего блока %s с, затем без данных %s с.\n' "$active" "$idle"
+    printf '  Байт по секундам от начала тела: %s\n' "$profile"
+  fi
   if (( rc )); then
     detail=$(grep '^curl: ' "$tmp/log" | tail -n 1 | LC_ALL=C tr -cd '[:print:]' | cut -c1-240)
     [[ -z $detail ]] || printf '  %s\n' "$detail"
   fi
 }
 
+row() {
+  local txt color=$red version=$5 reason=$6 idle=$7 status=${code:-000}
+  [[ $status != 000 ]] || status=-
+  [[ $version != 0 && -n $version ]] || version=-
+  case $stage/$reason in
+    DONE/OK) txt='OK'; color=$green ;;
+    DONE/REDIRECT) txt='Редирект'; color=$yellow ;;
+    DONE/HTTP_ERROR) txt='Ошибка HTTP' ;;
+    TCP/TIMEOUT) txt='Таймаут TCP' ;;
+    TCP/REFUSED) txt='Отказ TCP' ;;
+    TLS/TIMEOUT) txt='Таймаут TLS' ;;
+    HEADERS/TIMEOUT) txt='Таймаут до HTTP' ;;
+    CERT/*) txt='Ошибка сертификата' ;;
+    BODY/TIMEOUT)
+      txt='Таймаут загрузки'
+      if [[ -n $idle ]]; then txt="$txt · без данных $idle с"; fi ;;
+    BODY/SIZE_MISMATCH) txt="Ожидалось $expected байт" ;;
+    BODY/INCOMPLETE) txt='Неполная загрузка' ;;
+    LOCAL/PERMISSION) txt='Нет разрешения у клиента' ;;
+    *) txt="$stage/$reason" ;;
+  esac
+  awk -v n="$attempt" -v ver="$version" -v code="$status" -v c="$1" -v a="$2" -v f="$3" -v t="$4" -v b="${bytes:-0}" '
+    function ms(x) {return x>0?sprintf("%.0f",1000*x):"-"}
+    BEGIN {
+      printf "%3d %5s %5s %6s %6s %7s %7s %10s  ", n,ver,code,ms(c),ms(a-c),ms(f),ms(t),b
+    }'
+  printf '%s%s%s\n' "$color" "$txt" "$reset"
+}
+
 record_primary() {
   (( tcp_count += tcp, tls_count += tls, done_count += ok ))
+  case "$stage/$last_reason" in
+    TCP/TIMEOUT) (( timeouts += 1 )) ;;
+    TCP/REFUSED) (( refused += 1 )) ;;
+    HEADERS/*) (( before_headers += 1 )) ;;
+    TLS/*) (( tls_errors += 1 )) ;;
+    BODY/TIMEOUT)
+      if (( stalled )) && [[ $code == 2?? && $bytes =~ ^[1-9][0-9]{0,10}$ ]]; then
+        (( quiet += 1 ))
+        if (( min_size == 0 || bytes < min_size )); then min_size=$bytes; fi
+        if (( bytes > max_size )); then max_size=$bytes; fi
+      fi ;;
+    DONE/HTTP_ERROR)
+      case "$code" in
+        403) (( forbidden += 1 )) ;;
+        451) (( legal += 1 )) ;;
+        5??) (( server_errors += 1 )) ;;
+      esac ;;
+  esac
   case $stage in
     LOCAL) (( local_count += 1 )) ;;
     CERT) (( cert_count += 1 )) ;;
-    BODY) (( broken += 1 )); offsets="$offsets $bytes" ;;
+    BODY) (( broken += 1, pauses += stalled )); offsets="$offsets $bytes" ;;
     DONE)
       case $code in
         2??) (( good += 1 )) ;;
@@ -293,6 +478,17 @@ record_primary() {
 }
 
 summary() {
+  if (( ! verbose )) && [[ -n $domain ]]; then
+    if [[ -s $tmp/selected ]]; then awk '!seen[$0]++' "$tmp/selected"; fi
+    if [[ -n $plain_status ]]; then
+      printf '  HTTP 80 · коды%s' "$plain_status"
+      if [[ $plain_status == *000* ]]; then printf ' (000 = нет ответа)'; fi
+      printf '\n'
+    fi
+    if [[ -n $control && $ip == $direct ]]; then echo "  Контрольный TLS · $control · $other_tls/$attempts"; fi
+    if (( redirects )); then echo '  Конечный URL после редиректа не проверялся.'; fi
+    return
+  fi
   printf '\nИтог для %s:%s, попыток %s\n' "$ip" "$port" "$attempts"
   printf 'TCP %d/%d' "$tcp_count" "$attempts"
   if [[ -z $domain ]]; then
@@ -303,8 +499,8 @@ summary() {
   printf ', GET завершён %d/%d (2xx=%d, 3xx=%d, 4xx/5xx=%d)\n' \
     "$done_count" "$attempts" "$good" "$redirects" "$errors"
   if (( port != 80 )); then
-    echo "Дополнительно: TCP 80 доступен $plain/$attempts."
-    if [[ -n $control ]]; then echo "Контрольный TLS ($control): $other_tls/$attempts."; fi
+    if (( ! https_only )); then echo "Дополнительно: TCP 80 доступен $plain/$attempts."; fi
+    if [[ -n $control && $ip == $direct ]]; then echo "Контрольный TLS ($control): $other_tls/$attempts."; fi
   fi
   if (( local_count )); then
     echo 'Есть локальная ошибка. Проверьте разрешения, curl и хранилище CA.'
@@ -333,6 +529,7 @@ summary() {
   fi
   if (( broken )); then
     echo "Ошибка передачи или неверный размер после HTTP-заголовков. Получено байт:$offsets."
+    if (( pauses )); then echo "Пауза перед таймаутом ≥3 с после получения данных: $pauses/$attempts."; fi
     echo 'Повторите с большим таймаутом на одном статическом файле известного размера.'
   fi
   if (( errors )); then echo 'Получен HTTP 4xx/5xx. Проверьте URL, WAF, геоправила и журналы сервера.'; fi
@@ -340,65 +537,287 @@ summary() {
   if (( good == attempts )); then echo 'Все GET завершились с 2xx с этой точки измерения.'; fi
 }
 
-main() {
-  parse_args "$@"
-  local timer='' candidate tmp
-  for candidate in timeout gtimeout perl; do
-    if have "$candidate"; then timer=$candidate; break; fi
-  done
-  if [[ -n $domain ]]; then
-    have curl || die 'Установите curl для проверки сайта, даже если скрипт скачан через wget'
-  elif [[ -z $timer ]]; then
-    die 'Для TCP нужен timeout, gtimeout или perl'
+# Сторонние источники. Их ответ не подменяет сетевые измерения.
+lookup_registry() {
+  local query=$1 url http rc result
+  local -a flags
+  flags=(-q -sS --connect-timeout 5 --max-time 15 --max-filesize 262144
+         --proto '=https' -w '%{http_code}' -o "$tmp/registry")
+  if [[ $registry == --rkn ]]; then
+    url="https://rkn-test.ru/api/check?domain=$query"
+    http=$(curl "${flags[@]}" "$url" 2>"$tmp/api-error")
+    rc=$?
+  else
+    url="https://proxy.seyka.ru/v1/redirekto/rkn?query=$query&limit=1"
+    # Передаём заголовок через stdin.
+    http=$(printf 'Authorization: Bearer %s\n' "$api_key" |
+      curl "${flags[@]}" -H @- "$url" 2>"$tmp/api-error")
+    rc=$?
   fi
-  tmp=$(mktemp -d /tmp/ip-check.XXXXXXXX) || die 'Не удалось создать временный каталог'
-  trap 'rm -rf -- "$tmp"' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM HUP
+  printf '  %s  ' "$query"
+  if (( rc )) || [[ $http != 200 ]]; then
+    echo "UNKNOWN (HTTP=${http:-000}, curl=$rc)"
+    return
+  fi
+  result=$(python3 -I -c '
+import json,sys
+def check(doc, provider, query):
+    if not isinstance(doc,dict) or doc.get("error"):
+        return "UNKNOWN"
+    if provider == "--rkn":
+        if doc.get("success") is not True or doc.get("status") == "error":
+            return "UNKNOWN"
+        if doc.get("domain","").lower() != query.lower():
+            return "UNKNOWN (другой домен)"
+        item = doc["checks"]["registry"].get("in_registry")
+        cache = " (кэш API)" if doc.get("cached") is True else ""
+    else:
+        if doc.get("query","").lower() != query.lower():
+            return "UNKNOWN (другой запрос)"
+        item = doc.get("domainBlocked")
+        cache = ""
+        if item is False:
+            if doc.get("ipCollision") is True:
+                return "IP_COLLISION (совпадение по общему IP)"
+            if doc.get("ipCollision") is not False or doc.get("matches") != []:
+                return "UNKNOWN"
+    if type(item) != bool:
+        return "UNKNOWN"
+    return ("FOUND" if item else "NOT_FOUND") + cache
+try:
+    print(check(json.load(sys.stdin), *sys.argv[1:]))
+except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+    print("UNKNOWN (формат ответа)")
+' "$registry" "$query" <"$tmp/registry")
+  case $result in
+    FOUND*) echo "$result · есть совпадение, сверьте объект и основание в реестре РКН" ;;
+    NOT_FOUND*) echo "$result · источник не нашёл записи, сетевые ограничения возможны" ;;
+    *) echo "${result:-UNKNOWN}" ;;
+  esac
+}
+
+registry_report() {
+  [[ -n $registry ]] || return 0
+  if [[ $registry == --rkn ]]; then
+    echo 'Сторонняя проверка реестра через rkn-test.ru (только домен)'
+    lookup_registry "$domain"
+  else
+    echo 'Сторонняя проверка реестра через Сейку'
+    if [[ -n $domain ]]; then lookup_registry "$domain"; fi
+    if [[ -n $direct ]]; then lookup_registry "$direct"; fi
+  fi
+  echo 'Совпадение в базе не устанавливает причину сбоя. Официальная проверка https://blocklist.rkn.gov.ru/'
+}
+
+# Диагноз описывает наблюдаемый этап. Совпадение с базой не меняет правило.
+diagnose() {
+  if (( local_count == attempts )); then
+    echo '  Вывод · Проверка остановилась на клиенте. Сначала устраните локальную ошибку.'
+  elif (( timeouts == attempts )); then
+    echo "  Вывод · TCP не установился за $limit с. Возможны потери, фильтрация по IP/порту или firewall."
+    if [[ -n $domain ]]; then
+      echo '  В этих запросах имя сайта по TLS и HTTP ещё не передавалось.'
+    fi
+  elif (( refused == attempts )); then
+    echo '  Вывод · Активный отказ TCP. Проверьте, слушает ли сервис порт и нет ли правила REJECT.'
+  elif [[ -z $domain ]]; then
+    if (( tcp_count < attempts )); then echo '  Вывод · Есть ошибки TCP. Проверьте коды попыток и доступность сервиса.'; fi
+  elif (( cert_count == attempts )); then
+    echo '  Вывод · Не прошла проверка сертификата. Проверьте имя, цепочку доверия и время.'
+  elif (( tls_errors == attempts )); then
+    if (( other_tls == attempts )); then
+      echo '  Вывод · TLS контрольного сайта работает. Возможны настройки виртуального хоста или фильтрация по SNI.'
+    else
+      echo '  Вывод · TCP работает, TLS не завершён. Проверьте TLS на сервере и доступ из другой сети.'
+    fi
+  elif (( before_headers == attempts )); then
+    echo '  Вывод · Нет итогового статуса HTTP. Проверьте задержки приложения, прокси и канала.'
+  elif (( legal == attempts )); then
+    echo '  Вывод · HTTP 451 сообщает о правовом ограничении. По статусу нельзя определить орган или оборудование.'
+  elif (( forbidden == attempts )); then
+    echo '  Вывод · Получен HTTP 403. Проверьте права, правила WAF и ограничения по стране.'
+  elif (( server_errors == attempts )); then
+    echo '  Вывод · Ответы 5xx. Проверьте сервер, прокси и соединение между ними.'
+  elif (( quiet == attempts && attempts >= 3 && (max_size-min_size)*10 <= max_size )); then
+    echo "  Вывод · Загрузка замирает после $min_size–$max_size байт. Каждый раз пауза ≥3 с."
+    echo '  Возможны фильтрация трафика, в том числе ТСПУ, потери в сети или сбой сервера/CDN.'
+    echo '  Подтвердить ТСПУ по этому замеру нельзя. Сравните один статический файл из двух сетей.'
+  elif (( broken == attempts )); then
+    echo '  Вывод · Ответ начался, но проверка тела не пройдена. Сравните размер файла и увеличьте таймаут.'
+  elif (( errors == attempts )); then
+    echo '  Вывод · Получены HTTP-ошибки. Проверьте адрес страницы и журналы веб-сервера.'
+  elif (( done_count != attempts || errors )); then
+    echo '  Вывод · Результаты различаются. Повторите проверку того же ресурса из другой сети.'
+  elif (( good == attempts )); then
+    echo '  Вывод · Все загрузки завершены с 2xx из этой сети.'
+  fi
+}
+
+check_target() {
+  local ip=$1 source=$2
   local tcp_count=0 tls_count=0 cert_count=0 local_count=0 done_count=0 broken=0 offsets=''
-  local good=0 redirects=0 errors=0 plain=0 other_tls=0 bare=0 attempt
-  local tcp tls ok stage code bytes
-  printf '=== %s | IP=%s | port=%s | domain=%s | timeout=%ss ===\n' \
-    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$ip" "$port" "${domain:-none}" "$limit"
-  if [[ -n $domain ]]; then echo 'HTTP/1.1, GET до 1 МиБ/с. Время в секундах от старта запроса.'; fi
-  auxiliary
+  local good=0 redirects=0 errors=0 plain=0 other_tls=0 bare=0 attempt pauses=0
+  local tcp tls ok stage code bytes stalled outcome=FAIL tcp_result main_result other_result
+  local last_reason='' timeouts=0 refused=0 before_headers=0 tls_errors=0 quiet=0
+  local min_size=0 max_size=0 forbidden=0 legal=0 server_errors=0
+  local last_headers='' plain_status='' label tint=$red
+  : >"$tmp/selected"
+  printf '\n=== %s | %s:%s ===\n' "$source" "$ip" "$port"
+  ping_check
+  if [[ -z $domain && $verbose == 0 ]]; then
+    printf '  №  %-17s' "TCP $port"
+    if (( port != 80 && ! https_only )); then printf '  TCP 80'; fi
+    printf '\n'
+  elif (( ! verbose )); then
+    echo '  №  HTTP   Код    TCP   +TLS    TTFB   Всего       Байт  Результат'
+  fi
   for ((attempt=1; attempt<=attempts; attempt++)); do
-    printf '\n[%d/%d] %s UTC\n' "$attempt" "$attempts" "$(date -u '+%H:%M:%S')"
+    if (( verbose )); then printf '\n[%d/%d] %s UTC\n' "$attempt" "$attempts" "$(date -u '+%H:%M:%S')"; fi
     if [[ -z $domain ]]; then
       if tcp_only "$port"; then (( tcp_count += 1 )); fi
-      if (( port != 80 )); then tcp_only 80; fi
+      main_result=$tcp_result other_result=''
+      case $main_result in
+        TIMEOUT) (( timeouts += 1 )) ;;
+        REFUSED) (( refused += 1 )) ;;
+        PERMISSION) (( local_count += 1 )) ;;
+      esac
+      if (( port != 80 && ! https_only )); then tcp_only 80; other_result=$tcp_result; fi
+      if (( ! verbose )); then printf '%3d  %-17s  %s\n' "$attempt" "$main_result" "$other_result"; fi
     elif (( port == 80 )); then
       web http "$domain" 80 "$path" "$expected"
       record_primary
     else
       web https "$domain" "$port" "$path" "$expected"
       record_primary
-      if [[ -n $control ]]; then
+      if [[ -n $control && $ip == $direct ]]; then
         web https "$control" "$port" /
         (( other_tls += tls ))
       fi
-      web http "$domain" 80 /
-      (( plain += tcp ))
+      if (( ! https_only )); then
+        web http "$domain" 80 /
+        (( plain += tcp ))
+      fi
     fi
     if (( attempt < attempts )); then sleep 1; fi
   done
-  if (( port != 80 )); then
-    if [[ -n $domain ]]; then handshake "$domain"; fi
-    handshake ''
+  if (( port != 80 )) && [[ -z $domain || $verbose == 1 ]]; then
+    if (( tcp_count )); then
+      if [[ -n $domain ]]; then handshake "$domain"; fi
+      handshake ''
+    elif (( verbose )); then
+      echo 'TLS: пропуск дополнительных рукопожатий, нет успешного TCP.'
+    fi
   fi
   route_check
   summary
-  echo 'Одна точка измерения не определяет, кто ограничивает доступ. Сравните с другой сетью и логами сервера.'
+  if (( ! verbose )); then diagnose; fi
   if [[ -z $domain ]]; then
-    (( tcp_count == attempts )) && exit 0
-  else
-    if [[ -n $expected ]]; then
-      (( good == attempts )) && exit 0
+    if (( tcp_count == attempts )); then outcome=TCP_OK; fi
+  elif (( good == attempts )); then
+    outcome=OK
+  elif [[ -z $expected ]] && (( done_count == attempts && errors == 0 )); then
+    outcome=REDIRECT
+  fi
+  if [[ $outcome == FAIL && $exit_code == 0 ]]; then exit_code=1; fi
+  if [[ -n $domain ]]; then
+    if (( compare )); then
+      if [[ $ip == "$direct" ]]; then direct_result=$outcome
+      else
+        (( extra_count += 1 ))
+        if [[ $outcome == OK ]]; then (( extra_ok += 1 )); fi
+      fi
+    fi
+    if (( verbose )); then
+      label="$outcome  TCP=$tcp_count/$attempts  2xx=$good/$attempts  3xx=$redirects  BODY_ERR=$broken"
+    elif [[ $outcome == OK ]]; then
+      label="Загружено $good/$attempts"; tint=$green
+    elif [[ $outcome == REDIRECT ]]; then
+      label="Редиректы $redirects/$attempts"; tint=$yellow
+    elif (( local_count == attempts )); then label='Ошибка клиента'
+    elif (( tcp_count == 0 )); then label="Нет TCP · 0/$attempts"
+    elif (( cert_count == attempts )); then label='Ошибка сертификата'
+    elif (( port != 80 && tls_count == 0 )); then label='Сбой TLS'
+    elif (( broken )); then label="Загружено $good/$attempts · ошибок передачи $broken"
+    elif (( errors )); then label="Ошибок HTTP $errors/$attempts"
+    else label="Загружено $good/$attempts · есть сбои"; fi
+    printf '  %-8s %-15s  %s%s%s\n' "$source" "$ip" "$tint" "$label" "$reset" >>"$tmp/results"
+  fi
+}
+
+main() {
+  local api_key='' timer='' candidate tmp
+  export -n api_key
+  if [[ -n ${SEYKA_API_KEY:-} ]]; then api_key=$SEYKA_API_KEY; unset SEYKA_API_KEY; fi
+  parse_args "$@"
+  local direct_result='' extra_ok=0 extra_count=0
+  local records='' direct=$ip source count=0 dns_rc=0 exit_code=0
+  local red='' green='' yellow='' reset=''
+  if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]] && (( ! verbose )); then
+    red=$'\033[31m' green=$'\033[32m' yellow=$'\033[33m' reset=$'\033[0m'
+  fi
+  local observer=0 version major minor connect_limit=$limit
+  for candidate in timeout gtimeout perl; do
+    if have "$candidate"; then timer=$candidate; break; fi
+  done
+  if [[ -n $domain ]]; then
+    have curl || die 'Установите curl для проверки сайта, даже если скрипт скачан через wget'
+    version=$(curl -q -V)
+    if [[ $proto == --http2 && $version != *HTTP2* ]]; then die 'В этой сборке curl нет HTTP/2'; fi
+    if have python3 && [[ $version =~ ^curl[[:space:]]+([0-9]+)\.([0-9]+) ]]; then
+      major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
+      if (( major > 7 || (major == 7 && minor >= 63) )); then observer=1; fi
+    fi
+  elif [[ -z $timer ]]; then
+    die 'Для TCP нужен timeout, gtimeout или Perl'
+  fi
+  tmp=$(mktemp -d /tmp/ip-check.XXXXXXXX) || die 'Не удалось создать временный каталог'
+  trap 'rm -rf -- "$tmp"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+  printf '=== ip-check 2.0 | %s | %s | таймаут %s с ===\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${domain:-none}" "$limit"
+  if [[ -n $domain ]]; then
+    if (( verbose )); then
+      echo "GET до 1 МиБ/с. Лимит подключения $connect_limit с. Время в секундах от старта запроса."
     else
-      (( done_count == attempts && errors == 0 )) && exit 0
+      echo "Время в мс · +TLS отдельно от TCP · TTFB и итог от старта · подключение до $connect_limit с"
+    fi
+    if (( ! observer )); then echo 'Без измерения пауз. Нужны Python 3 и curl 7.63+.'; fi
+    resolve_site || dns_rc=$?
+    if (( dns_rc != 0 )) && [[ -z $direct || $compare == 1 ]]; then exit_code=$dns_rc; fi
+  fi
+  registry_report
+  if [[ -n $direct ]]; then
+    source=IP
+    if [[ " $records " == *" $direct "* ]]; then source=IP+DNS; fi
+    check_target "$direct" "$source"
+  fi
+  if [[ -z $direct || $compare == 1 ]]; then
+    for candidate in $records; do
+      if (( count >= 8 )); then
+        echo 'Проверены только первые 8 IPv4 из DNS. Остальные пропущены.'
+        exit_code=1
+        break
+      fi
+      (( count += 1 ))
+      if [[ $candidate != "$direct" ]]; then check_target "$candidate" DNS; fi
+    done
+  fi
+  if [[ -s $tmp/results ]]; then
+    printf '\nСводка основных GET для %s%s\n' "$domain" "$path"
+    cat "$tmp/results"
+  fi
+  if (( compare )); then
+    if (( dns_rc != 0 )); then echo 'Сравнение неполное. Нет данных DNS.'
+    elif (( extra_count == 0 )); then echo 'В DNS только указанный IP. Независимого адреса для сравнения нет.'
+    elif [[ $direct_result == FAIL ]] && (( extra_ok > 0 )); then
+      echo 'По указанному IP есть сбой, через другой адрес DNS получены 2xx. Проверьте правила прямого доступа.'
+    elif [[ $direct_result == OK ]] && (( extra_ok < extra_count )); then
+      echo 'Прямой GET успешен. Проверьте ответы и настройки остальных адресов DNS.'
     fi
   fi
-  exit 1
+  if (( exit_code )); then echo 'Для локализации сбоя сравните тот же запрос из другой сети.'; fi
+  exit "$exit_code"
 }
 
 main "$@" </dev/null
